@@ -64,6 +64,7 @@ Common HTTP status codes:
 | `200` | Request completed |
 | `202` | Operation accepted and is being processed asynchronously |
 | `401` | API key is missing, invalid, or disabled |
+| `402` | Insufficient funds for a balance payment |
 | `403` | Current IP is not allowed or an IP whitelist is required |
 | `404` | Object or method not found |
 | `409` | State conflict or another operation is already running |
@@ -104,7 +105,7 @@ For these methods, send parameters only in the JSON body. The `confirm`, `includ
 
 These POST methods allow 20 requests per minute per API key and method, including retries. New read methods allow 60 requests per minute; purchase history allows 6. Exceeding the limit returns HTTP `429` with `Retry-After`.
 
-Paid changes return `status=payment_required` and a `payment_url`. Complete the payment using this link. Creating a payment link does not mean the change has been completed and does not automatically charge the account balance. HTTP `202` with `status=accepted` means that the operation has been accepted; check the result through the VPS or order information.
+By default, paid changes return `status=payment_required` and a `payment_url`. Complete the payment using this link. Creating a payment link does not mean the change has been completed and does not automatically charge the account balance. HTTP `202` with `status=accepted` means that the operation has been accepted; check the result through the VPS or order information. IP changes also support the explicit balance payment mode described below.
 
 ## Service status
 
@@ -853,7 +854,126 @@ Requests an IP change for an existing VPS. An IP whitelist, `confirm=true`, and 
 
 `new_ip` is the string from the `value` field returned by `GET /api/vps/{id}/ips`. If `requires_recreate=true`, also send `"allow_data_loss": true`. Without this confirmation, the method returns `data_loss_confirmation_required`.
 
-A paid change returns `status=payment_required` and `payment_url`. A free change may return `status=completed` or HTTP `202` with `status=accepted`. Refresh the VPS connection details after completion.
+Without explicit balance payment, a paid change returns `status=payment_required` and `payment_url`. A free change may return `status=completed` or HTTP `202` with `status=accepted`. Refresh the VPS connection details after completion.
+
+### Pay for an IP change from your balance
+
+To pay when submitting `POST /api/vps/{id}/ip`, also pass:
+
+| Parameter | Type | Description |
+|---|---|---|
+| `payment_method` | string | `balance` pays from the account balance; `payment_link` or omitting this parameter keeps the existing payment flow |
+| `max_amount` | string | Maximum new debit, for example `"30.00"`; required for `balance` |
+| `currency` | string | `RUB` or `USD`, matching the account currency; required for `balance` |
+
+```json
+{
+  "new_ip": "203.0.113.21",
+  "payment_method": "balance",
+  "max_amount": "30.00",
+  "currency": "RUB",
+  "confirm": true
+}
+```
+
+`max_amount` must be a string with two decimal places, from `"0.00"` to `"9999999.99"`. The example amount is fictional; fetch the current price using `GET /api/vps/{id}/ips` before submitting the request. The cabinet calculates the price. `max_amount` limits the debit and does not set the price. Exceeding the limit returns `price_limit_exceeded`. There is no automatic currency conversion.
+
+Successful payment returns HTTP `202`:
+
+```json
+{
+  "type": true,
+  "data": {
+    "vps_id": 20001,
+    "request_id": 30001,
+    "status": "accepted",
+    "payment_status": "paid",
+    "amount": "30.00",
+    "currency": "RUB"
+  }
+}
+```
+
+`request_id` is the IP invoice ID, represented as `ip_30001` in purchase history. Payment does not mean that the IP has already changed. Check the VPS state and connection details. The existing free first-change flow keeps its existing response and does not debit the balance.
+
+An insufficient balance returns HTTP `402`, `insufficient_balance`, `request_id`, and `payment_taken=false`. An invoice may already exist. Use the following method after topping up; do not create another IP change request.
+
+After `balance_payment_outcome_unknown`, `operation_outcome_unknown`, or a lost connection, do not submit payment with a new key. Reconcile purchase history, balance transactions, and the VPS state; contact support if necessary.
+
+### POST /api/vps/{id}/ip/pay-from-balance
+
+Pays an existing unpaid IP invoice from the account balance without creating another IP change request. Requires an IP whitelist, `confirm=true`, and `Idempotency-Key`.
+
+```json
+{
+  "ip_request_id": 30001,
+  "max_amount": "30.00",
+  "currency": "RUB",
+  "confirm": true
+}
+```
+
+The invoice must belong to the current account and the specified VPS. Price, invoice state, target IP, and operation admission are checked using cabinet rules. A cancelled invoice returns `invoice_unavailable`. An invoice already paid returns `payment_status=already_paid` without another debit. Successful payment uses the same HTTP `202` response format as payment during submission.
+
+For an invoice requiring VPS recreation, also pass `"allow_data_loss": true`. Do not add this confirmation automatically.
+
+Use a separate key for a new payment attempt after a confirmed rejection without a debit, such as after `insufficient_balance` followed by a top-up. Reusing the old key returns the saved rejection. This does not permit a new attempt after an uncertain outcome.
+
+### POST /api/vps/{id}/rf-checks
+
+Starts the cabinet's standard VPS reachability check from Russia. It uses the existing cabinet check profile, including its configured port; this method does not change the port. Requires an IP whitelist, `confirm=true`, and `Idempotency-Key`. The VPS is resolved within the current account. You cannot supply an arbitrary probe IP, declare an IP blocked through a request parameter, or disable checks.
+
+```json
+{
+  "confirm": true
+}
+```
+
+Job acceptance returns HTTP `202`, `data.id`, and `status=queued` or `running`. Acceptance does not confirm an IP block. Cabinet restrictions apply, including NAT support, budgets, repeated checks, and VPS readiness.
+
+### GET /api/vps/{id}/rf-checks/latest
+
+Returns the latest applicable check and admission state for starting a check. Requires an IP whitelist. No parameters are required.
+
+### GET /api/rf-checks/{check_id}
+
+Returns the state of a check belonging to the current account. Requires an IP whitelist. `check_id` is the 32-character hexadecimal ID returned when starting the check.
+
+Checks are asynchronous. A reachability measurement does not guarantee reachability through every network or establish inclusion in a particular blocking registry.
+
+### GET /api/vps/{id}/rf-replacement/offer
+
+Returns a free replacement offer based on the standard reachability check. Requires an IP whitelist.
+
+```http
+GET /api/vps/20001/rf-replacement/offer?check_id=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+```
+
+Use your current check's `check_id`. When eligible, the response includes `can_replace`, `binding`, `available_ips`, `confirmation_version`, `expires_at`, `limits`, and `price=0`. An offer does not reserve an address. Expired results, changed VPS context, consumed results, and exhausted quotas are rejected using cabinet rules.
+
+### POST /api/vps/{id}/rf-replacement
+
+Confirms a free replacement from the returned offer. Requires an IP whitelist, `confirm=true`, and `Idempotency-Key`.
+
+```json
+{
+  "check_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "binding": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "selected_ip": "203.0.113.21",
+  "confirmation": "ip-replacement-v2",
+  "confirm": true
+}
+```
+
+Pass the returned `binding`, `confirmation_version` as `confirmation`, and an address from `available_ips` unchanged. The example values are fictional. Before execution, the cabinet revalidates ownership, VPS binding, check evidence, expiry, selected IP, and quotas. Paid changes and the first free change do not replace this procedure.
+
+HTTP `202` and `operation_id` indicate acceptance. Reusing the same key uses the native RF operation journal; changing parameters returns `idempotency_conflict`. Keys are scoped to the current account and RF operation type, including different API keys for the account. Use a separate key for each check and each replacement.
+
+### GET /api/vps/{id}/rf-replacement
+
+Returns the latest RF operation and confirmed replacement history for the current VPS. Requires an IP whitelist. No parameters are required.
+
+Do not treat a replacement as complete until its confirmed `status=succeeded`. Check `guest_verified`, the VPS state, and updated connection details as needed. Read methods do not pay or confirm an IP replacement; replacement is submitted only through the standard confirmation flow.
 
 ### GET /api/vps/{id}/snapshots
 
@@ -1108,6 +1228,13 @@ This operation is irreversible. Do not repeat the request after a successful res
 | `POST /api/vps/{id}/backups/{backup_id}/delete` | Delete backup |
 | `GET /api/vps/{id}/ips` | IP change options |
 | `POST /api/vps/{id}/ip` | Change IP |
+| `POST /api/vps/{id}/ip/pay-from-balance` | Pay an existing IP invoice from balance |
+| `POST /api/vps/{id}/rf-checks` | Check reachability from Russia |
+| `GET /api/vps/{id}/rf-checks/latest` | Latest reachability check |
+| `GET /api/rf-checks/{check_id}` | Reachability check state |
+| `GET /api/vps/{id}/rf-replacement/offer` | Free RF replacement offer |
+| `POST /api/vps/{id}/rf-replacement` | Confirm a free RF replacement |
+| `GET /api/vps/{id}/rf-replacement` | RF replacement state |
 | `POST /api/orders/{id}/location` | Change location |
 | `POST /api/orders/{id}/processor` | Change processor |
 | `POST /api/orders/{id}/options` | Additional options |
@@ -1125,3 +1252,4 @@ This operation is irreversible. Do not repeat the request after a successful res
 - Show operation details to the user before charges or deletion.
 - Refresh the VPS list after creation, cloning, and reinstallation.
 - Never share API keys, passwords, or payment links with third parties.
+
